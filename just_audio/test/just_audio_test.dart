@@ -555,6 +555,42 @@ void runTests() {
     await player.dispose();
   });
 
+  // What the platform side does to fetch a stream source.
+  Future<List<int>> fetchThroughProxy(AudioPlayer player) async {
+    final proxyUri = Uri.parse(player.icyMetadata!.info!.url!);
+    final request = await HttpClient().getUrl(proxyUri);
+    final response = await request.close();
+    return response.expand((chunk) => chunk).toList();
+  }
+
+  test('seek while paused recovers a dead proxy', () async {
+    final player = AudioPlayer();
+    await player.setAudioSource(TestStreamAudioSource(tag: 'stream-test'));
+    expect(await fetchThroughProxy(player), equals(byteRangeData));
+
+    // As when the OS closes the socket of a suspended app.
+    await player.killProxyForTesting();
+    await expectLater(
+        fetchThroughProxy(player), throwsA(isA<SocketException>()));
+
+    await player.seek(const Duration(seconds: 1));
+
+    expect(player.playing, isFalse);
+    expect(await fetchThroughProxy(player), equals(byteRangeData));
+    await player.dispose();
+  });
+
+  test('loading recovers a dead proxy', () async {
+    final player = AudioPlayer();
+    await player.setAudioSource(TestStreamAudioSource(tag: 'stream-test'));
+    await player.killProxyForTesting();
+
+    await player.setAudioSource(TestStreamAudioSource(tag: 'stream-test'));
+
+    expect(await fetchThroughProxy(player), equals(byteRangeData));
+    await player.dispose();
+  });
+
   test('sequence', () async {
     final source1 = ConcatenatingAudioSource(children: [
       LoopingAudioSource(

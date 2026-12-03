@@ -1175,9 +1175,7 @@ class AudioPlayer {
           // If the proxy died while we were paused, recover it first. This may
           // also send a play request internally (reload path), but we always
           // send one below too; the platform will ignore the duplicate.
-          if (_playlistNeedsProxy() && await _proxy._needsRecovery()) {
-            await _recoverProxy();
-          }
+          await _ensureProxyRunning();
           // If the native platform is already active, send it a play request.
           // NOTE: If a load() request happens simultaneously, this may result
           // in two play requests being sent. The platform implementation should
@@ -1408,6 +1406,12 @@ class AudioPlayer {
               PositionDiscontinuityReason.seek,
               prevPlaybackEvent,
               playbackEvent));
+          // A seek makes the platform fetch through the proxy, also while
+          // paused. The reload of a recovery lands on the seek target, which
+          // the event above already carries.
+          if (_active) {
+            await _ensureProxyRunning();
+          }
           final response = await (await _platform)
               .seek(SeekRequest(position: position, index: index));
           if (playing && !_active) {
@@ -1913,18 +1917,20 @@ class AudioPlayer {
     }
   }
 
+  /// Recovers the proxy if the playlist needs it and it has died. Called
+  /// before asking an active platform to play or seek, since both make it
+  /// fetch through the proxy.
+  Future<void> _ensureProxyRunning() async {
+    if (_playlistNeedsProxy() && await _proxy._needsRecovery()) {
+      await _recoverProxy();
+    }
+  }
+
   /// Called when the proxy HTTP server dies unexpectedly (e.g. the OS closed
   /// the socket after app suspension). Attempts to restart the proxy, then
   /// reloads the native player if needed to refresh stale proxy URLs.
   Future<void> _recoverProxy() async {
     if (_disposed || _proxy._restarting) return;
-
-    // If the player is not actively playing, don't restart the proxy eagerly.
-    // • _active=false  → ensureRunning() is called by _onLoad() on the next
-    //   play/load, which will call start() and bind a fresh port.
-    // • _active=true, paused → play() detects !_proxy._running and calls
-    //   _setPlatformActive(true, force: true) to reload and restart the proxy.
-    if (!playing) return;
 
     _proxy._restarting = true;
     try {
@@ -2820,10 +2826,20 @@ class _ProxyHttpServer {
   /// but differ in other respects such as the port or headers.
   String _requestKey(Uri uri) => '${uri.path}?${uri.query}';
 
-  /// Starts the server if it is not already running.
-  Future<dynamic> ensureRunning() async {
-    if (_running) return;
-    return await start();
+  Future<void>? _ensuringRunning;
+
+  /// Starts the server if it is not already running, and restarts it if it
+  /// died without [_running] noticing (e.g. the OS closed its socket while
+  /// the app was suspended).
+  Future<void> ensureRunning() => _ensuringRunning ??=
+      _ensureRunning().whenComplete(() => _ensuringRunning = null);
+
+  Future<void> _ensureRunning() async {
+    if (await _needsRecovery()) {
+      await _restart();
+    } else if (!_running) {
+      await start();
+    }
   }
 
   /// Starts the server.
@@ -2894,9 +2910,10 @@ class _ProxyHttpServer {
     if (_lastPort == null) return false; // proxy never started
     if (!_running) return true; // already known dead
     try {
+      // Not _server.port, which throws once the server is closed.
       final socket = await Socket.connect(
         InternetAddress.loopbackIPv4,
-        _server.port,
+        _lastPort!,
         timeout: const Duration(milliseconds: 100),
       );
       socket.destroy();
